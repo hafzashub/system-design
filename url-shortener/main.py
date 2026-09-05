@@ -6,10 +6,14 @@ import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, HttpUrl
 
 
-app = FastAPI(title="URL Shortener", version="1.0.0")
+app = FastAPI(
+    title="URL Shortener",
+    version="1.0.0",
+)
 
 
 # -----------------------------
@@ -24,6 +28,15 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is not configured")
 
 
+# -----------------------------
+# Database connection pool
+# -----------------------------
+
+pool = ConnectionPool(
+    conninfo=DATABASE_URL,
+    min_size=2,
+    max_size=10,
+)
 
 
 # -----------------------------
@@ -32,15 +45,6 @@ if not DATABASE_URL:
 
 CODE_ALPHABET = string.ascii_letters + string.digits
 CODE_LENGTH = 6
-
-
-
-# -----------------------------
-# Database connection
-# -----------------------------
-
-def get_db_connection():
-    return psycopg.connect(DATABASE_URL)
 
 
 # -----------------------------
@@ -66,6 +70,21 @@ def generate_short_code() -> str:
         secrets.choice(CODE_ALPHABET)
         for _ in range(CODE_LENGTH)
     )
+
+
+# -----------------------------
+# Health check
+# -----------------------------
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+# -----------------------------
+# Create short URL
+# -----------------------------
+
 @app.post(
     "/shorten",
     response_model=ShortenResponse,
@@ -83,25 +102,20 @@ def shorten_url(
         short_code = generate_short_code()
 
         try:
-            conn = get_db_connection()
-
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    """
-                    INSERT INTO urls (short_code, original_url)
-                    VALUES (%s, %s)
-                    """,
-                    (short_code, original_url),
-                )
-
-            conn.commit()
-            conn.close()
+            with pool.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO urls (short_code, original_url)
+                        VALUES (%s, %s)
+                        """,
+                        (short_code, original_url),
+                    )
 
             break
 
         except psycopg.errors.UniqueViolation:
-            conn.rollback()
-            conn.close()
+            continue
 
     else:
         raise HTTPException(
@@ -121,6 +135,7 @@ def shorten_url(
         original_url=original_url,
     )
 
+
 # -----------------------------
 # Redirect
 # -----------------------------
@@ -128,21 +143,18 @@ def shorten_url(
 @app.get("/{short_code}")
 def redirect_url(short_code: str) -> RedirectResponse:
 
-    conn = get_db_connection()
+    with pool.connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT original_url
+                FROM urls
+                WHERE short_code = %s
+                """,
+                (short_code,),
+            )
 
-    with conn.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT original_url
-            FROM urls
-            WHERE short_code = %s
-            """,
-            (short_code,),
-        )
-
-        row = cursor.fetchone()
-
-    conn.close()
+            row = cursor.fetchone()
 
     if row is None:
         raise HTTPException(
